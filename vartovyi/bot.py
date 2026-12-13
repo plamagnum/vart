@@ -24,8 +24,10 @@ log = logging.getLogger("vartovyi")
 HELP = [
     "Команди: !status — стан сервера і сайту | !check — перевірити зараз | "
     "!problems — лише проблеми",
-    "!feeds — стан RSS-стрічок | !rss — оновити стрічки зараз | "
+    "!feeds — список RSS-стрічок з номерами | !rss — оновити стрічки зараз | "
     "!mute [хвилини] — приглушити алерти (типово 60) | !unmute | !version",
+    "!addfeed <категорія> <url> [назва] — додати стрічку | "
+    "!delfeed <номер або назва> — видалити. Категорії: Програмування, Кібербезпека, Електроніка, ШІ",
 ]
 
 
@@ -49,7 +51,6 @@ class Bot:
         self.monitor = Monitor(cfg.get("monitor", {}), self.send_alert)
         self.rss = RSSWatcher(cfg.get("rss", {}), self.send_rss)
         self.started = time.time()
-        self._cooldown: dict = {}
 
     # ---------- вихід ----------
 
@@ -76,11 +77,7 @@ class Bot:
         if not self.is_admin(prefix):
             log.info("Відхилено команду від %s: %s", prefix, text)
             return
-        # простий антифлуд: не частіше ніж раз на 3 с від одного користувача
-        now = time.monotonic()
-        if now - self._cooldown.get(nick, 0) < 3:
-            return
-        self._cooldown[nick] = now
+        log.info("Команда від %s: %s", prefix, text)
 
         cmd, _, arg = text[len(self.prefix):].strip().partition(" ")
         cmd, arg = cmd.lower(), arg.strip()
@@ -102,6 +99,9 @@ class Bot:
             for s in bad:
                 say(f"\x0304✘\x0f {s.summary}")
         elif cmd == "check":
+            if self.monitor._lock.locked():
+                say("Перевірка вже виконується, зачекай кілька секунд.")
+                return
             say("Запускаю перевірку…")
             results = await self.monitor.run_once()
             bad = [r for r in results if not r.ok]
@@ -111,9 +111,27 @@ class Bot:
             for line in self.rss.report():
                 say(line)
         elif cmd == "rss":
+            if self.rss._lock.locked():
+                say("Стрічки вже оновлюються, зачекай.")
+                return
             say("Оновлюю стрічки…")
             n = await self.rss.poll_all()
             say(f"Нових записів: {n}")
+        elif cmd == "addfeed":
+            parts = arg.split(None, 2)
+            if len(parts) < 2:
+                say("Використання: !addfeed <категорія> <url> [назва], "
+                    "напр.: !addfeed Електроніка https://hackaday.com/blog/feed/ Hackaday")
+                return
+            category, url = parts[0], parts[1]
+            name = parts[2] if len(parts) > 2 else ""
+            say(f"Перевіряю {url} …")
+            say(await self.rss.add_feed(category, url, name, nick))
+        elif cmd in ("delfeed", "rmfeed"):
+            if not arg:
+                say("Використання: !delfeed <номер або назва> (номери видно в !feeds)")
+                return
+            say(self.rss.remove_feed(arg))
         elif cmd == "mute":
             try:
                 minutes = int(arg) if arg else 60
@@ -128,13 +146,15 @@ class Bot:
         elif cmd == "version":
             up = int(time.time() - self.started)
             say(f"vartovyi {__version__}, працює {up // 3600} год {up % 3600 // 60} хв")
+        else:
+            say(f"Невідома команда «{cmd}». Список команд: {self.prefix}help")
 
     # ---------- запуск ----------
 
     async def run(self) -> None:
         tasks = [asyncio.ensure_future(self.irc.run_forever()),
                  asyncio.ensure_future(self.monitor.loop())]
-        if self.rss.feeds:
+        if self.rss_channel:
             tasks.append(asyncio.ensure_future(self.rss.loop()))
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()

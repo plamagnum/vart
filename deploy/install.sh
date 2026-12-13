@@ -12,6 +12,9 @@ cp -r vartovyi requirements.txt /opt/vartovyi/
 python3 -m venv /opt/vartovyi/venv
 /opt/vartovyi/venv/bin/pip install --upgrade pip -q
 /opt/vartovyi/venv/bin/pip install -r /opt/vartovyi/requirements.txt -q
+# Реєструємо /opt/vartovyi у venv, щоб "python -m vartovyi" працював з будь-якого каталогу
+SITE=$(/opt/vartovyi/venv/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+echo /opt/vartovyi > "$SITE/vartovyi.pth"
 
 install -d -o root -g vartovyi -m 750 /etc/vartovyi
 if [ ! -f /etc/vartovyi/config.toml ]; then

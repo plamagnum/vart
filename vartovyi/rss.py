@@ -10,7 +10,8 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Dict, List, Optional
+from typing import Awaitable, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 import aiohttp
 import feedparser
@@ -25,6 +26,14 @@ CATEGORY_COLORS = {
     "кібербезпека": "04",    # червоний
     "електроніка": "07",     # помаранчевий
     "ші": "06",              # фіолетовий
+}
+
+# Канонічне написання відомих категорій (для !addfeed без урахування регістру)
+CANONICAL_CATEGORIES = {
+    "програмування": "Програмування",
+    "кібербезпека": "Кібербезпека",
+    "електроніка": "Електроніка",
+    "ші": "ШІ",
 }
 
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -52,8 +61,6 @@ class RSSWatcher:
     def __init__(self, cfg: dict, say: SayFn):
         self.cfg = cfg
         self.say = say
-        self.feeds: List[dict] = cfg.get("feeds", [])
-        self.status: Dict[str, FeedStatus] = {f["url"]: FeedStatus() for f in self.feeds}
         self.db = sqlite3.connect(cfg.get("db_path", "vartovyi.db"))
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS seen (
@@ -61,10 +68,114 @@ class RSSWatcher:
                 PRIMARY KEY (feed, item));
             CREATE TABLE IF NOT EXISTS feed_meta (
                 feed TEXT PRIMARY KEY, etag TEXT, modified TEXT, initialized INTEGER DEFAULT 0);
+            -- стрічки, додані командою !addfeed
+            CREATE TABLE IF NOT EXISTS user_feeds (
+                url TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL,
+                added_by TEXT, added_at REAL);
+            -- стрічки з config.toml, вимкнені командою !delfeed
+            CREATE TABLE IF NOT EXISTS disabled_feeds (url TEXT PRIMARY KEY);
         """)
         self.db.commit()
+        self.feeds: List[dict] = self._load_feeds()
+        self.status: Dict[str, FeedStatus] = {f["url"]: FeedStatus() for f in self.feeds}
         self._session: Optional[aiohttp.ClientSession] = None
         self._lock = asyncio.Lock()
+
+    # ---------- список стрічок ----------
+
+    def _load_feeds(self) -> List[dict]:
+        disabled = {r[0] for r in self.db.execute("SELECT url FROM disabled_feeds")}
+        feeds, urls = [], set()
+        for f in self.cfg.get("feeds", []):
+            if f["url"] in disabled or f["url"] in urls:
+                continue
+            feeds.append(dict(f, source="config"))
+            urls.add(f["url"])
+        for url, name, cat, by in self.db.execute(
+                "SELECT url, name, category, added_by FROM user_feeds ORDER BY added_at"):
+            if url not in urls:
+                feeds.append({"url": url, "name": name, "category": cat,
+                              "source": "irc", "added_by": by})
+                urls.add(url)
+        return feeds
+
+    def _find(self, query: str) -> Tuple[Optional[dict], str]:
+        """Пошук стрічки за номером зі списку !feeds, назвою або URL."""
+        q = query.strip()
+        if q.isdigit():
+            i = int(q)
+            if 1 <= i <= len(self.feeds):
+                return self.feeds[i - 1], ""
+            return None, f"Немає стрічки з номером {i} (усього {len(self.feeds)})."
+        ql = q.lower()
+        for f in self.feeds:
+            if f["url"] == q or f.get("name", "").lower() == ql:
+                return f, ""
+        hits = [f for f in self.feeds if ql in f.get("name", "").lower()]
+        if len(hits) == 1:
+            return hits[0], ""
+        if hits:
+            names = ", ".join(f.get("name", "?") for f in hits[:5])
+            return None, f"Під «{q}» підходить кілька стрічок: {names}. Уточни або вкажи номер."
+        return None, f"Стрічку «{q}» не знайдено. Номери видно в !feeds."
+
+    async def add_feed(self, category: str, url: str, name: str, added_by: str) -> str:
+        u = urlparse(url)
+        if u.scheme not in ("http", "https") or not u.netloc:
+            return "Адреса має починатися з http:// або https://"
+        if any(f["url"] == url for f in self.feeds):
+            return "Ця стрічка вже є в списку."
+        category = CANONICAL_CATEGORIES.get(category.lower(), category)[:30]
+
+        self._ensure_session()
+        try:
+            status, body, _ = await self._download(url)
+            if status != 200:
+                return f"Не вдалося завантажити стрічку: HTTP {status}"
+            parsed = await asyncio.get_running_loop().run_in_executor(None, feedparser.parse, body)
+        except Exception as e:
+            return f"Не вдалося завантажити стрічку: {str(e)[:120] or e.__class__.__name__}"
+        if not parsed.entries:
+            hint = " Схоже, це звичайна сторінка, а не RSS/Atom." if parsed.bozo else ""
+            return "За цією адресою немає записів стрічки." + hint
+
+        name = clean(name or parsed.feed.get("title", "") or u.netloc, 60)
+        # запам'ятовуємо наявні записи, щоб не засипати канал архівом
+        for e in parsed.entries:
+            self._mark_seen(url, self._item_id(e))
+        self._set_meta(url, None, None, 1)
+        self.db.execute("DELETE FROM disabled_feeds WHERE url=?", (url,))
+        in_config = any(f["url"] == url for f in self.cfg.get("feeds", []))
+        if in_config:
+            feed = next(dict(f, source="config") for f in self.cfg["feeds"] if f["url"] == url)
+        else:
+            self.db.execute(
+                "INSERT OR REPLACE INTO user_feeds VALUES(?,?,?,?,?)",
+                (url, name, category, added_by, time.time()))
+            feed = {"url": url, "name": name, "category": category,
+                    "source": "irc", "added_by": added_by}
+        self.db.commit()
+        self.feeds.append(feed)
+        self.status[url] = FeedStatus(last_ok=time.time())
+        num = len(self.feeds)
+        return (f"Додано №{num}: [{feed['category']}] {feed['name']} — {len(parsed.entries)} записів "
+                f"у стрічці. Нові з'являтимуться в {self.cfg.get('channel', 'каналі')}.")
+
+    def remove_feed(self, query: str) -> str:
+        feed, err = self._find(query)
+        if feed is None:
+            return err
+        url = feed["url"]
+        if feed.get("source") == "config":
+            self.db.execute("INSERT OR IGNORE INTO disabled_feeds VALUES(?)", (url,))
+            note = " Вона з config.toml, тому лише вимкнена; повернути: !addfeed з тією ж адресою."
+        else:
+            self.db.execute("DELETE FROM user_feeds WHERE url=?", (url,))
+            note = ""
+        self.db.commit()
+        self.feeds = [f for f in self.feeds if f["url"] != url]
+        self.status.pop(url, None)
+        return f"Видалено: [{feed.get('category', '-')}] {feed.get('name', url)}.{note}"
 
     # ---------- база ----------
 
@@ -97,9 +208,12 @@ class RSSWatcher:
         key = e.get("id") or e.get("link") or (e.get("title", "") + e.get("published", ""))
         return hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()
 
-    async def _fetch(self, feed: dict) -> Optional[list]:
-        url = feed["url"]
-        etag, modified, _ = self._meta(url)
+    def _ensure_session(self) -> None:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(headers={
+                "User-Agent": "Mozilla/5.0 (compatible; vartovyi-rss/1.0)"})
+
+    async def _download(self, url: str, etag=None, modified=None):
         headers = {}
         if etag:
             headers["If-None-Match"] = etag
@@ -107,12 +221,18 @@ class RSSWatcher:
             headers["If-Modified-Since"] = modified
         timeout = aiohttp.ClientTimeout(total=30)
         async with self._session.get(url, headers=headers, timeout=timeout) as r:
-            if r.status == 304:
-                return []
-            if r.status != 200:
-                raise RuntimeError(f"HTTP {r.status}")
-            body = await r.content.read(5_000_000)
-            new_etag, new_mod = r.headers.get("ETag"), r.headers.get("Last-Modified")
+            body = await r.content.read(5_000_000) if r.status == 200 else b""
+            return r.status, body, r.headers
+
+    async def _fetch(self, feed: dict) -> Optional[list]:
+        url = feed["url"]
+        etag, modified, _ = self._meta(url)
+        status, body, hdrs = await self._download(url, etag, modified)
+        if status == 304:
+            return []
+        if status != 200:
+            raise RuntimeError(f"HTTP {status}")
+        new_etag, new_mod = hdrs.get("ETag"), hdrs.get("Last-Modified")
         parsed = await asyncio.get_running_loop().run_in_executor(None, feedparser.parse, body)
         if parsed.bozo and not parsed.entries:
             raise RuntimeError(f"не вдалося розібрати стрічку: {parsed.get('bozo_exception')}")
@@ -168,15 +288,13 @@ class RSSWatcher:
 
     async def poll_all(self) -> int:
         async with self._lock:
-            if self._session is None or self._session.closed:
-                self._session = aiohttp.ClientSession(headers={
-                    "User-Agent": "Mozilla/5.0 (compatible; vartovyi-rss/1.0)"})
+            self._ensure_session()
             sem = asyncio.Semaphore(5)
 
             async def one(f):
                 async with sem:
                     return await self.poll_feed(f)
-            counts = await asyncio.gather(*(one(f) for f in self.feeds))
+            counts = await asyncio.gather(*(one(f) for f in list(self.feeds)))
             return sum(counts)
 
     async def loop(self) -> None:
@@ -195,7 +313,7 @@ class RSSWatcher:
 
     def report(self) -> List[str]:
         lines = []
-        for f in self.feeds:
+        for i, f in enumerate(self.feeds, 1):
             st = self.status.get(f["url"], FeedStatus())
             if st.last_error:
                 mark = f"{C}04✘{R}"
@@ -205,8 +323,9 @@ class RSSWatcher:
                 info = f"ок, оголошено за сесію: {st.announced}"
             else:
                 mark, info = "…", "ще не перевірялась"
-            lines.append(f"{mark} [{f.get('category', '-')}] {f.get('name', f['url'])} — {info}")
-        return lines or ["Стрічок не налаштовано."]
+            who = f" {C}14(+{f['added_by']}){R}" if f.get("added_by") else ""
+            lines.append(f"{i}. {mark} [{f.get('category', '-')}] {f.get('name', f['url'])}{who} — {info}")
+        return lines or ["Стрічок немає. Додати: !addfeed <категорія> <url> [назва]"]
 
     async def close(self) -> None:
         if self._session:
