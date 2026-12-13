@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 import hashlib
 import html
 import logging
@@ -80,6 +81,7 @@ class RSSWatcher:
         self.status: Dict[str, FeedStatus] = {f["url"]: FeedStatus() for f in self.feeds}
         self._session: Optional[aiohttp.ClientSession] = None
         self._lock = asyncio.Lock()
+        self._news_lock = asyncio.Lock()
 
     # ---------- список стрічок ----------
 
@@ -277,6 +279,67 @@ class RSSWatcher:
             await self.say(f"{C}14… і ще {len(new) - limit} з «{feed.get('name', url)}»{R}")
         st.announced += len(to_announce)
         return len(to_announce)
+
+    # ---------- перегляд на запит (!news) ----------
+
+    def _select(self, query: str) -> Tuple[List[dict], str, str]:
+        """Повертає (стрічки, назва вибірки, помилка)."""
+        q = query.strip()
+        if not q or q.lower() in ("все", "всі", "all", "*"):
+            return list(self.feeds), "усіх стрічок", ""
+        cat = [f for f in self.feeds if f.get("category", "").lower() == q.lower()]
+        if cat:
+            return cat, f"категорії {cat[0]['category']}", ""
+        feed, err = self._find(q)
+        if feed is None:
+            return [], "", err
+        return [feed], feed.get("name", feed["url"]), ""
+
+    async def latest(self, query: str, count: int) -> List[str]:
+        """Завантажує стрічки зараз і повертає останні записи. Нічого не позначає як побачене."""
+        feeds, title, err = self._select(query)
+        if err:
+            return [err]
+        if not feeds:
+            return ["Стрічок немає. Додати: !addfeed <категорія> <url> [назва]"]
+        if self._news_lock.locked():
+            return ["Попередній !news ще виконується, зачекай."]
+        async with self._news_lock:
+            self._ensure_session()
+            loop = asyncio.get_running_loop()
+            sem = asyncio.Semaphore(5)
+
+            async def one(f):
+                async with sem:
+                    status, body, _ = await self._download(f["url"])
+                    if status != 200:
+                        raise RuntimeError(f"HTTP {status}")
+                    return (await loop.run_in_executor(None, feedparser.parse, body)).entries
+
+            results = await asyncio.gather(*(one(f) for f in feeds), return_exceptions=True)
+
+        items, failed = [], []
+        for f, res in zip(feeds, results):
+            if isinstance(res, Exception):
+                failed.append(f.get("name", f["url"]))
+                continue
+            for idx, e in enumerate(res[:count]):
+                t = e.get("published_parsed") or e.get("updated_parsed")
+                items.append((calendar.timegm(t) if t else None, idx, f, e))
+        if len(feeds) > 1:
+            # зі змішаних стрічок — найновіші за датою; записи без дати в кінці
+            items.sort(key=lambda x: (x[0] is not None, x[0] or 0), reverse=True)
+        items = items[:count]
+
+        lines = [f"{B}Останні записи {title}{B} ({len(items)}):"]
+        for ts, _, f, e in items:
+            date = time.strftime("%d.%m %H:%M", time.localtime(ts)) if ts else "—"
+            lines.append(f"{C}14{date}{R} " + self.format(f, e))
+        if not items:
+            lines.append("Записів не знайдено.")
+        if failed:
+            lines.append(f"{C}04Не вдалося завантажити:{R} " + ", ".join(failed[:5]))
+        return lines
 
     def format(self, feed: dict, e) -> str:
         cat = feed.get("category", "")

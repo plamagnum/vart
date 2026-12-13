@@ -28,7 +28,11 @@ HELP = [
     "!mute [хвилини] — приглушити алерти (типово 60) | !unmute | !version",
     "!addfeed <категорія> <url> [назва] — додати стрічку | "
     "!delfeed <номер або назва> — видалити. Категорії: Програмування, Кібербезпека, Електроніка, ШІ",
+    "!news — 5 найновіших записів з усіх стрічок | !news <номер, назва або категорія> [кількість], "
+    "напр.: !news 6 | !news hackaday 10 | !news ші",
 ]
+
+NEWS_MAX = 15  # більше за раз не показуємо, щоб не флудити
 
 
 class Bot:
@@ -132,6 +136,19 @@ class Bot:
                 say("Використання: !delfeed <номер або назва> (номери видно в !feeds)")
                 return
             say(self.rss.remove_feed(arg))
+        elif cmd == "news":
+            parts = arg.split()
+            count = 5
+            if len(parts) >= 2 and parts[-1].isdigit():
+                count = int(parts.pop())
+            if count < 1:
+                count = 5
+            clipped = count > NEWS_MAX
+            count = min(count, NEWS_MAX)
+            for line in await self.rss.latest(" ".join(parts), count):
+                say(line)
+            if clipped:
+                say(f"(показую не більше {NEWS_MAX} записів за раз)")
         elif cmd == "mute":
             try:
                 minutes = int(arg) if arg else 60
