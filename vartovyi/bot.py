@@ -17,6 +17,7 @@ except ModuleNotFoundError:  # AlmaLinux 9 має Python 3.9
 from . import __version__
 from .irc import IRCClient
 from .monitor import Monitor
+from .notes import Notes
 from .rss import RSSWatcher
 
 log = logging.getLogger("vartovyi")
@@ -30,6 +31,9 @@ HELP = [
     "!delfeed <номер або назва> — видалити. Категорії: Програмування, Кібербезпека, Електроніка, ШІ",
     "!news — 5 найновіших записів з усіх стрічок | !news <номер, назва або категорія> [кількість], "
     "напр.: !news 6 | !news hackaday 10 | !news ші",
+    "Записник: усе, що пишеш у каналі записника, зберігається (рядок з «+» — дописати до попереднього). "
+    "!notes [#тег ...] [старі] [сторінка] | !tags [абетка] | !find слова | !note <№ або текст> | "
+    "!delnote <№> | !tag <№> +тег -тег",
 ]
 
 NEWS_MAX = 15  # більше за раз не показуємо, щоб не флудити
@@ -44,9 +48,14 @@ class Bot:
         self.alert_channel = cfg.get("alerts", {}).get("channel")
         self.alert_users = cfg.get("alerts", {}).get("notify_users", [])
         self.rss_channel = cfg.get("rss", {}).get("channel", self.alert_channel)
+        ncfg = dict(cfg.get("notes", {}))
+        self.notes = None
+        if ncfg.get("channel"):
+            ncfg.setdefault("db_path", cfg.get("rss", {}).get("db_path", "vartovyi.db"))
+            self.notes = Notes(ncfg, self.irc_say)
 
         chans = list(icfg.get("channels", []))
-        for ch in (self.alert_channel, self.rss_channel):
+        for ch in (self.alert_channel, self.rss_channel, self.notes and self.notes.channel):
             if ch and ch not in chans:
                 chans.append(ch)
         icfg["channels"] = chans
@@ -57,6 +66,9 @@ class Bot:
         self.started = time.time()
 
     # ---------- вихід ----------
+
+    def irc_say(self, target: str, text: str) -> None:
+        self.irc.say(target, text)
 
     async def send_alert(self, text: str) -> None:
         if self.alert_channel:
@@ -74,12 +86,18 @@ class Bot:
         return any(fnmatch.fnmatchcase(prefix.lower(), m.lower()) for m in self.admins)
 
     async def on_privmsg(self, prefix: str, target: str, text: str) -> None:
-        if not text.startswith(self.prefix):
+        is_cmd = text.startswith(self.prefix)
+        in_notes = self.notes is not None and self.notes.is_channel(target)
+        if not is_cmd and not in_notes:
             return
         nick = prefix.split("!", 1)[0]
         reply_to = nick if target == self.irc.nick else target
         if not self.is_admin(prefix):
-            log.info("Відхилено команду від %s: %s", prefix, text)
+            if is_cmd:
+                log.info("Відхилено команду від %s: %s", prefix, text)
+            return
+        if not is_cmd:
+            self.notes.capture(nick, text, target)
             return
         log.info("Команда від %s: %s", prefix, text)
 
@@ -149,6 +167,53 @@ class Bot:
                 say(line)
             if clipped:
                 say(f"(показую не більше {NEWS_MAX} записів за раз)")
+        elif cmd in ("note", "notes", "tags", "find", "delnote", "tag") and self.notes is None:
+            say("Записник вимкнено: додай розділ [notes] з channel = \"#notes\" у конфіг.")
+        elif cmd == "note":
+            if not arg:
+                say("Використання: !note <номер> — показати запис, !note <текст> — зберегти")
+            elif arg.isdigit():
+                for line in self.notes.show(int(arg)):
+                    say(line)
+            else:
+                await self.notes.save_now(nick, arg, reply_to)
+        elif cmd == "notes":
+            tags, oldest, page = [], False, 1
+            for tok in arg.split():
+                if tok.startswith("#") and len(tok) > 1:
+                    tags.append(tok[1:].lower())
+                elif tok.lower() in ("старі", "старые", "old"):
+                    oldest = True
+                elif tok.isdigit():
+                    page = int(tok)
+                else:
+                    tags.append(tok.lower())
+            for line in self.notes.list_notes(tags, oldest, page):
+                say(line)
+        elif cmd == "tags":
+            for line in self.notes.tags_summary(arg.lower() in ("абетка", "abc", "алфавіт")):
+                say(line)
+        elif cmd == "find":
+            words = arg.split()
+            page = 1
+            if len(words) > 1 and words[-1].isdigit():
+                page = int(words.pop())
+            if not words:
+                say("Використання: !find <слова> [сторінка]")
+                return
+            for line in self.notes.find(words, page):
+                say(line)
+        elif cmd == "delnote":
+            if not arg.isdigit():
+                say("Використання: !delnote <номер>")
+                return
+            say(self.notes.delete(int(arg)))
+        elif cmd == "tag":
+            parts = arg.split()
+            if len(parts) < 2 or not parts[0].isdigit():
+                say("Використання: !tag <номер> +тег -тег")
+                return
+            say(self.notes.retag(int(parts[0]), parts[1:]))
         elif cmd == "mute":
             try:
                 minutes = int(arg) if arg else 60
@@ -189,6 +254,8 @@ class Bot:
         await asyncio.gather(*tasks, return_exceptions=True)
         await self.monitor.close()
         await self.rss.close()
+        if self.notes:
+            await self.notes.close()
 
 
 def main() -> None:
