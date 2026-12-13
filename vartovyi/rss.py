@@ -41,8 +41,64 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
 
 
+# Кодування, якими найчастіше помилково читають UTF-8 (сайтом або парсером)
+_MOJIBAKE_CODECS = ("cp1252", "cp1250", "iso8859-2", "latin-1", "cp1251")
+_NON_ASCII_RUN = re.compile(r"[^\x00-\x7f]{2,}")
+
+
+def _to_bytes(run: str, enc: str) -> Tuple[bytes, int]:
+    """Як run.encode(enc), але керівні символи U+0080–U+009F перетворюються
+    на відповідні байти: так поводяться Windows і браузери з байтами,
+    яких немає в кодуванні (напр. 0x81 у cp1250). Повертає ще й кількість таких замін."""
+    out, passthrough = bytearray(), 0
+    for ch in run:
+        try:
+            out += ch.encode(enc)
+        except UnicodeEncodeError:
+            if 0x80 <= ord(ch) <= 0x9F:
+                out.append(ord(ch))
+                passthrough += 1
+            else:
+                raise
+    return bytes(out), passthrough
+
+
+def _case_anomalies(text: str) -> int:
+    """Скільки великих літер стоїть одразу після малих («нОвая») — ознака не того кодування."""
+    return sum(1 for a, b in zip(text, text[1:]) if a.islower() and b.isupper())
+
+
+def _fix_run(m: "re.Match") -> str:
+    run = m.group(0)
+    best = None
+    for i, enc in enumerate(_MOJIBAKE_CODECS):
+        try:
+            raw, passthrough = _to_bytes(run, enc)
+            fixed = raw.decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            continue
+        if fixed == run or any(0x80 <= ord(c) <= 0x9F or c == "\ufffd" for c in fixed):
+            continue
+        score = (_case_anomalies(fixed), passthrough, i)
+        if best is None or score < best[0]:
+            best = (score, fixed)
+    return best[1] if best else run
+
+
+def fix_mojibake(text: str) -> str:
+    """Виправляє «кракозябри» на зразок «Đ˝ĐľĐ˛Đ°ŃŹ» → «новая», «â€”» → «—».
+
+    Кожну послідовність не-ASCII символів пробуємо перекодувати назад у байти
+    поширеними однобайтовими кодуваннями і прочитати як UTF-8. Нормальний текст
+    (кирилиця, «café», «Łódź») так не перекодовується, тому залишається як є.
+    """
+    if not text or text.isascii():
+        return text
+    return _NON_ASCII_RUN.sub(_fix_run, text)
+
+
 def clean(text: str, limit: int = 220) -> str:
-    text = html.unescape(_TAG_RE.sub("", text or ""))
+    text = fix_mojibake(html.unescape(_TAG_RE.sub("", text or "")))
     text = _WS_RE.sub(" ", text).strip()
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
