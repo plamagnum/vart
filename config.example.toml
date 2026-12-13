@@ -1,0 +1,177 @@
+# Конфігурація бота «Вартовий». Скопіюйте в /etc/vartovyi/config.toml
+# і обмежте права: chmod 640, власник root:vartovyi (тут є паролі).
+
+[irc]
+host = "127.0.0.1"        # IRC-сервер на цій же машині
+port = 6697
+tls = true
+tls_verify = false        # локальний сервер із самопідписаним сертифікатом; для 6667 поставте tls = false
+nick = "vartovyi"
+username = "vartovyi"
+realname = "Server monitor & RSS bot"
+server_password = ""      # якщо IRC-сервер вимагає пароль (PASS)
+sasl_username = ""        # якщо є services з SASL — найнадійніший варіант
+sasl_password = ""
+nickserv_password = ""    # альтернатива SASL: IDENTIFY через NickServ
+channels = []             # додаткові канали; канали з [alerts] і [rss] додаються автоматично
+# channel_keys = { "#ops" = "секретний_ключ" }
+command_prefix = "!"
+
+# Хто може віддавати команди (маски nick!user@host, підтримуються * і ?).
+# Найнадійніше — за host/cloak. Маска лише за ніком безпечна тільки
+# якщо нік зареєстрований і сервер не дає його зайняти іншим.
+admins = [
+    "твійнік!*@127.0.0.1",
+    # "твійнік!*@твій.cloak",
+]
+
+[alerts]
+channel = "#ops"          # канал для алертів (зробіть його +s +i або з ключем)
+notify_users = []         # ще й особисті повідомлення, напр. ["твійнік"]
+
+[monitor]
+interval = 60             # секунд між перевірками
+fail_threshold = 2        # скільки поспіль невдач до алерту (захист від хибних тривог)
+disk_paths = ["/", "/var", "/home"]   # неіснуючі розділи просто приберіть
+disk_warn_percent = 85
+memory_warn_percent = 90
+swap_warn_percent = 50
+load_warn_per_cpu = 2.0   # 5-хвилинний load average на одне ядро
+check_failed_units = true # алерт, якщо будь-який юніт systemd у стані failed
+
+# Служби, які мають бути active. На AlmaLinux типово:
+#   httpd (Apache) або nginx, php-fpm, mariadb або mysqld,
+#   плюс ваш IRC-сервер: ngircd / inspircd / unrealircd / solanum / ergo
+services = ["httpd", "php-fpm", "mariadb", "sshd", "firewalld"]
+
+[[monitor.sites]]
+name = "WordPress"
+url = "https://example.com/"
+timeout = 15
+expect_status = 200
+expect_text = "</html>"           # сторінка має бути повною
+bad_texts = [                     # типові ознаки поломки WordPress
+    "Error establishing a database connection",
+    "There has been a critical error on this website",
+    "Briefly unavailable for scheduled maintenance",
+]
+slow_ms = 3000                    # алерт, якщо відповідь повільніша
+tls_warn_days = 14                # алерт, якщо сертифікат спливає менш ніж за 14 днів
+tls_verify = true
+
+# Друга перевірка: адмінка/логін теж має відповідати
+[[monitor.sites]]
+name = "wp-login"
+url = "https://example.com/wp-login.php"
+expect_status = 200
+expect_text = "user_login"
+bad_texts = ["Error establishing a database connection"]
+
+[rss]
+channel = "#news"
+interval = 900            # 15 хвилин
+max_items_per_feed = 3    # максимум записів з однієї стрічки за раз
+db_path = "/var/lib/vartovyi/state.db"
+
+# ---------------- Програмування ----------------
+[[rss.feeds]]
+name = "Hacker News (150+)"
+url = "https://hnrss.org/frontpage?points=150"
+category = "Програмування"
+
+[[rss.feeds]]
+name = "Lobsters"
+url = "https://lobste.rs/rss"
+category = "Програмування"
+
+[[rss.feeds]]
+name = "LWN.net"
+url = "https://lwn.net/headlines/rss"
+category = "Програмування"
+
+[[rss.feeds]]
+name = "GitHub Blog"
+url = "https://github.blog/feed/"
+category = "Програмування"
+
+[[rss.feeds]]
+name = "Python Insider"
+url = "https://blog.python.org/feeds/posts/default?alt=rss"
+category = "Програмування"
+
+# ---------------- Кібербезпека ----------------
+[[rss.feeds]]
+name = "Krebs on Security"
+url = "https://krebsonsecurity.com/feed/"
+category = "Кібербезпека"
+
+[[rss.feeds]]
+name = "BleepingComputer"
+url = "https://www.bleepingcomputer.com/feed/"
+category = "Кібербезпека"
+
+[[rss.feeds]]
+name = "The Hacker News"
+url = "https://feeds.feedburner.com/TheHackersNews"
+category = "Кібербезпека"
+
+[[rss.feeds]]
+name = "Schneier on Security"
+url = "https://www.schneier.com/feed/atom/"
+category = "Кібербезпека"
+
+[[rss.feeds]]
+name = "CISA Advisories"
+url = "https://www.cisa.gov/cybersecurity-advisories/all.xml"
+category = "Кібербезпека"
+max_items = 5
+
+# Особливо корисно для вашого сервера: вразливості плагінів WordPress
+[[rss.feeds]]
+name = "Wordfence"
+url = "https://www.wordfence.com/blog/feed/"
+category = "Кібербезпека"
+
+# ---------------- Електроніка ----------------
+[[rss.feeds]]
+name = "Hackaday"
+url = "https://hackaday.com/blog/feed/"
+category = "Електроніка"
+
+[[rss.feeds]]
+name = "CNX Software"
+url = "https://www.cnx-software.com/feed/"
+category = "Електроніка"
+
+[[rss.feeds]]
+name = "Adafruit Blog"
+url = "https://blog.adafruit.com/feed/"
+category = "Електроніка"
+max_items = 2
+
+[[rss.feeds]]
+name = "IEEE Spectrum"
+url = "https://spectrum.ieee.org/feeds/feed.rss"
+category = "Електроніка"
+
+# ---------------- ШІ ----------------
+[[rss.feeds]]
+name = "Simon Willison"
+url = "https://simonwillison.net/atom/everything/"
+category = "ШІ"
+max_items = 2
+
+[[rss.feeds]]
+name = "Hugging Face Blog"
+url = "https://huggingface.co/blog/feed.xml"
+category = "ШІ"
+
+[[rss.feeds]]
+name = "Google DeepMind"
+url = "https://deepmind.google/blog/rss.xml"
+category = "ШІ"
+
+[[rss.feeds]]
+name = "OpenAI News"
+url = "https://openai.com/news/rss.xml"
+category = "ШІ"

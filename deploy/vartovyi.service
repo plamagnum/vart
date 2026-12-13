@@ -1,0 +1,34 @@
+[Unit]
+Description=Vartovyi IRC monitor & RSS bot
+After=network-online.target
+Wants=network-online.target
+# Якщо IRC-сервер на цій же машині — розкоментуйте і вкажіть його службу:
+# After=ngircd.service
+
+[Service]
+Type=simple
+User=vartovyi
+Group=vartovyi
+WorkingDirectory=/opt/vartovyi
+ExecStart=/opt/vartovyi/venv/bin/python -m vartovyi -c /etc/vartovyi/config.toml
+Restart=always
+RestartSec=10
+StateDirectory=vartovyi
+Environment=PYTHONUNBUFFERED=1
+
+# Посилення ізоляції
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
