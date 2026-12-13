@@ -16,6 +16,8 @@ from urllib.parse import urlparse
 
 import aiohttp
 
+from .netutil import read_body
+
 log = logging.getLogger("vartovyi.monitor")
 
 # IRC-кольори
@@ -151,7 +153,7 @@ async def check_site(session: aiohttp.ClientSession, site: dict) -> List[CheckRe
     kw = {} if site.get("tls_verify", True) else {"ssl": False}
     try:
         async with session.get(site["url"], timeout=timeout, allow_redirects=True, **kw) as r:
-            body = await r.content.read(2_000_000)
+            body = await read_body(r, 5_000_000)
             ms = (time.monotonic() - t0) * 1000
             text = body.decode("utf-8", "replace")
     except asyncio.TimeoutError:
